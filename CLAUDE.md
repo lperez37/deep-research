@@ -1,10 +1,14 @@
 # CLAUDE.md
 
+**Last updated:** 2026-11-01
+
 ## Project Overview
 
 **deep-research** is a FastMCP-based MCP server that acts as a drop-in replacement
 for the official Tavily MCP server. It routes requests across multiple Tavily API
 keys to multiply free-tier credit allowances (1,000 credits/key/month).
+Optional search/extract fallback delegates to the separate
+`serp-tavily-fallback` service; fallback is not Tavily and may incur USD charges.
 
 ## Architecture
 
@@ -14,7 +18,14 @@ keys to multiply free-tier credit allowances (1,000 credits/key/month).
 - `deep_research/tavily_client.py` — Async httpx wrapper for Tavily REST API
 - `deep_research/audit.py` — MCP and HTTP requester metadata extraction
 - `deep_research/auth.py` — FastMCP bearer-token verifier
-- `deep_research/server.py` — FastMCP server with 5 tools (4 Tavily + credit-status)
+- `deep_research/serp_fallback.py` — Thin bounded service client; no billable retries
+- `deep_research/fallback_mapping.py` — Pure request/response adapters and visible provenance
+- `deep_research/fallback_service.py` — Service orchestration, audit metadata and optional enrichment
+- `deep_research/server.py` — 5 tools (4 Tavily + credit-status), routing and fallback orchestration
+
+Embedded `fallback.py`, `google_redirects.py` and provider settings were removed;
+do not add runtime dependencies on them. Provider credentials, redirect
+resolution, fetch concurrency and content budgets belong to the separate service.
 
 ## Quick Commands
 
@@ -29,7 +40,7 @@ pytest
 TAVILY_API_KEYS=key1,key2 python -m deep_research
 
 # Run server (HTTP mode)
-TAVILY_API_KEYS=key1,key2 TRANSPORT=http python -m deep_research
+TAVILY_API_KEYS=key1,key2 AUTH_TOKEN=dev-secret TRANSPORT=http python -m deep_research
 
 # Docker (HTTP on :8087)
 docker compose up -d
@@ -42,12 +53,25 @@ Production runs in Docker on `vps` at `~/apps/deep-research`, exposing
 
 ### Code changes — commit/push locally, then pull/deploy on VPS
 
+**No data destruction.** Before any cutover startup, follow
+[SETUP.md](SETUP.md#service-fallback-cutover-no-data-destruction): online SQLite
+backup (not a bare `.db` copy), preserve/tag the running image, record the current
+volume and set production `AUDIT_RETENTION_DAYS=0`. Zero disables pruning, not
+auditing; the default 90 would otherwise prune history. Retain all usage/audit
+rows and the historical `fallback_spend` table untouched. Existing-schema
+migrations only add `cooldown.reason`, `request_log.fallback_reason` and
+`request_log.fallback_request_id`.
+
+Recreate **only deep-research** with the same Compose project and volume. Never
+run `docker compose down -v`, remove/prune volumes, reset balances, delete rows,
+restore an older database over live history, or touch the SERP service.
+
 ```bash
 # 1. Locally: commit and push to origin/main
 git add <files> && git commit -m "..." && git push
 
-# 2. On VPS: pull and restart
-ssh luis@vps "cd ~/apps/deep-research && git pull && docker compose up -d --build"
+# 2. On VPS: only AFTER the backup/configuration checks above
+ssh luis@vps "cd ~/apps/deep-research && git pull && docker compose build deep-research && docker compose up -d --no-deps --force-recreate deep-research"
 
 # 3. Verify
 ssh luis@vps "docker compose -f ~/apps/deep-research/docker-compose.yml ps"
@@ -63,7 +87,7 @@ Mirror changes by hand:
 # 1. Edit local .env (for stdio/dev use)
 # 2. Edit VPS .env and recreate container so env_file is re-read
 ssh luis@vps "vi ~/apps/deep-research/.env"
-ssh luis@vps "cd ~/apps/deep-research && docker compose up -d --force-recreate"
+ssh luis@vps "cd ~/apps/deep-research && docker compose up -d --no-deps --force-recreate deep-research"
 
 # 3. Verify the new key count / values were picked up
 ssh luis@vps "docker logs deep-research-deep-research-1 2>&1 | grep 'Starting deep-research'"
@@ -71,7 +95,12 @@ ssh luis@vps "docker logs deep-research-deep-research-1 2>&1 | grep 'Starting de
 ```
 
 `docker compose restart` alone does NOT re-read `env_file` — use
-`up -d --force-recreate` after editing `.env`.
+`up -d --no-deps --force-recreate deep-research` after editing `.env`.
+
+For feature rollback disable fallback but retain `AUDIT_RETENTION_DAYS=0` and
+the same volume. Keep the old image for approved rollback; first verify that it
+can retain all history (legacy images may reject retention `0` or prune). Never
+blindly restore a pre-cutover `.env` or database. See SETUP.md for details.
 
 ## Tech Stack
 
@@ -95,14 +124,36 @@ ssh luis@vps "docker logs deep-research-deep-research-1 2>&1 | grep 'Starting de
 3. **Network auth is fail-closed**: HTTP and SSE require `AUTH_TOKEN` unless the
    explicit development override is set. Stdio remains a local process transport.
 
-4. **429 retry with cooldown rotation**: On rate limit errors, the current key
-   is placed in a time-bounded **cooldown** (default 24h, via `COOLDOWN_HOURS`)
-   and the request retries with the next available key (up to 3 attempts).
-   Cooldown is stored separately from the usage counter, so a 429 doesn't
-   inflate local credit accounting. The cooldown table survives monthly
-   rollover, so a stale 429 near a period boundary can't permanently lock a
-   key out of the new month — once the cooldown expires the router probes
-   the key again and resumes normal rotation if it succeeds.
+4. **Quota/rate rotation**: 432/433 use `COOLDOWN_HOURS=24`; 429/434 use
+   `RATE_LIMIT_COOLDOWN_SECONDS=60` or `Retry-After` clamped to 1–3600 seconds.
+   Rotate through usable keys before fallback. Cooldowns are separate from
+   usage, survive rollover and expire for re-probing; never fabricate credits
+   to mark a key unavailable. All-zero local balances bypass Tavily entirely.
+
+5. **Reported usage**: All Tavily requests internally set `include_usage=true`.
+   Account valid reported credits; estimate only if usage is missing/invalid.
+   Do not expose an additional public tool parameter.
+
+6. **Service fallback only**: Search/extract can fall back when every key is
+   exhausted or in quota/rate cooldown; crawl/map cannot. Tavily outages, 401s
+   and invalid input must not trigger fallback. The service has no monetary caps;
+   never retry potentially billed work, including timeout/ambiguous failures.
+   No bearer token is sent to it (Tailnet boundary); MCP auth is unchanged.
+
+7. **Visible provenance**: The first `_fallback_notice` starts `FALLBACK USED`
+   and identifies output as NOT Tavily. Structured `_fallback` and audit include
+   provider, trigger, service request ID and nullable reported cost. Unknown
+   cost stays `null`. Pass through service warnings, truncation and partial
+   redirects; unresolved URLs are omitted, never guessed. MCP initialize
+   instructions require agents to disclose fallback use, reason and provider.
+
+8. **Bounded optional enrichment/status**: Search normally returns snippets.
+   `include_raw_content` optionally fetches its top three results under a separate
+   35-second best-effort deadline; failure preserves snippets and unknown cost.
+   `credit-status` reports `usable_keys`, service-name `fallback_backend` and
+   locally observed `fallback_requests`, distinct from shared `fallback_service`
+   status (three-second timeout; failure never breaks Tavily credit display).
+   Search observed around 40 seconds is not a guarantee; client default is 200.
 
 ## Environment Variables
 
@@ -111,6 +162,7 @@ ssh luis@vps "docker logs deep-research-deep-research-1 2>&1 | grep 'Starting de
 | `TAVILY_API_KEYS` | Yes | — |
 | `CREDITS_PER_KEY` | No | `1000` |
 | `COOLDOWN_HOURS` | No | `24` |
+| `RATE_LIMIT_COOLDOWN_SECONDS` | No | `60` (1–3600) |
 | `DB_PATH` | No | `/data/credits.db` |
 | `TRANSPORT` | No | `stdio` |
 | `HOST` | No | `0.0.0.0` |
@@ -119,8 +171,19 @@ ssh luis@vps "docker logs deep-research-deep-research-1 2>&1 | grep 'Starting de
 | `ALLOW_UNAUTHENTICATED_HTTP` | No | `false` |
 | `TRUST_PROXY_HEADERS` | No | `false` |
 | `AUDIT_MAX_TEXT_CHARS` | No | `8192` |
-| `AUDIT_RETENTION_DAYS` | No | `90` |
+| `AUDIT_RETENTION_DAYS` | No | `90`; production **must set `0`**, retaining history with auditing enabled |
 | `AUDIT_BUSY_TIMEOUT_SECONDS` | No | `0.1` |
+| `SESSION_BURST_LIMIT` | No | `5` (`0` disables) |
+| `SESSION_BURST_WINDOW_SECONDS` | No | `60` |
+| `FALLBACK_ENABLED` | No | `false` |
+| `SERP_FALLBACK_URL` | When fallback enabled | empty; preferred `http://100.119.183.110:8090` |
+| `SERP_FALLBACK_TIMEOUT_SECONDS` | No | `200` (1–600) |
+
+`SERP_FALLBACK_URL` must be an HTTP(S) origin only, with no credentials, path,
+query or fragment. Use the Tailnet IP reachable from the container, not its
+`localhost`. Legacy embedded provider and local spending-cap settings are
+retired; do not document them as active safeguards. See [.env.example](.env.example)
+and [README.md](README.md) for configuration and accounting scope.
 
 ## Testing
 
@@ -131,3 +194,4 @@ account needed. Run with `pytest -v` for verbose output.
 
 - Keep focused functionality in separate modules rather than expanding `server.py`
 - Preserve exact public Tavily tool schemas when changing internal routing
+- Preserve public tool descriptions too; fallback disclosure belongs in initialize instructions and responses

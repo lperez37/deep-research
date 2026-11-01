@@ -1,0 +1,9 @@
+{
+  "request_id": "22222222-2222-4222-8222-222222222222",
+  "results": [
+    {"url": "https://example.com/research", "final_url": "https://example.com/research", "resolved_from_redirect": false, "source_url": "https://example.com/research", "title": "Example research", "format": "markdown", "content": "Public research.", "chars": 16, "original_chars": 16, "truncated": false, "selection": "full", "chunks_total": null, "chunks_returned": null, "images": [], "images_truncated": false, "provider_cached": false, "duration_ms": 180},
+    {"url": "https://google.com/goto?url=CAES1", "final_url": "https://example.org/reference", "resolved_from_redirect": true, "source_url": "https://example.org/reference", "title": "Resolved reference", "format": "markdown", "content": "Research reference.", "chars": 19, "original_chars": 9000, "truncated": true, "selection": "query", "chunks_total": 12, "chunks_returned": 1, "images": [], "images_truncated": false, "provider_cached": true, "duration_ms": 210}
+  ],
+  "failed": [{"url": "http://127.1/", "final_url": null, "code": "blocked_target", "reason": "legacy_ipv4", "message": "Host is not a public internet address", "retryable": false}],
+  "meta": {"duration_ms": 250, "cost_usd": 0.0, "provider": "jina", "warnings": [], "urls_requested": 3, "urls_succeeded": 2, "urls_failed": 1, "chars_returned": 35, "max_chars_per_url": 5000, "max_total_chars": 30000, "query_used": true, "redirects": {"found": 1, "resolved": 1, "unresolved": 0}, "cost_breakdown": {"jina_usd": 0.0, "goto_converter_usd": 0.0}}
+}

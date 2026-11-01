@@ -36,9 +36,18 @@ def _locked(method):
     return wrapper
 
 
-def _current_day() -> str:
-    """Return the current UTC day as ``YYYY-MM-DD``."""
-    return datetime.now(UTC).strftime("%Y-%m-%d")
+def _observed_cost_microusd(value: object) -> int | None:
+    """Store only finite, nonnegative numeric costs representable by SQLite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        scaled = value * 1_000_000
+        if value < 0 or not math.isfinite(scaled):
+            return None
+        amount = math.ceil(scaled)
+    except (OverflowError, ValueError):
+        return None
+    return amount if amount <= 2**63 - 1 else None
 
 
 class CreditTracker:
@@ -46,7 +55,7 @@ class CreditTracker:
 
     Three tables:
       - ``usage`` records monthly credit consumption per key.
-      - ``cooldown`` records per-key 429 cooldown expiry timestamps.
+      - ``cooldown`` records per-key unavailability expiry timestamps and reasons.
       - ``request_log`` records attributed Tavily request lifecycle events.
 
     Schema creation is additive and idempotent so existing ``credits.db`` files
@@ -100,10 +109,16 @@ class CreditTracker:
             """
             CREATE TABLE IF NOT EXISTS cooldown (
                 key_id          TEXT    PRIMARY KEY,
-                cooldown_until  INTEGER NOT NULL
+                cooldown_until  INTEGER NOT NULL,
+                reason          TEXT
             )
             """
         )
+        cooldown_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(cooldown)")
+        }
+        if "reason" not in cooldown_columns:
+            self._conn.execute("ALTER TABLE cooldown ADD COLUMN reason TEXT")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS request_log (
@@ -131,7 +146,9 @@ class CreditTracker:
                 fallback_provider    TEXT,
                 fallback_cost_microusd INTEGER,
                 fallback_items_returned INTEGER,
-                fallback_items_failed INTEGER
+                fallback_items_failed INTEGER,
+                fallback_reason      TEXT,
+                fallback_request_id  TEXT
             )
             """
         )
@@ -147,14 +164,6 @@ class CreditTracker:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_request_log_hostname "
             "ON request_log(hostname, created_at)"
-        )
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fallback_spend (
-                day        TEXT    PRIMARY KEY,
-                microusd   INTEGER NOT NULL DEFAULT 0
-            )
-            """
         )
         self._conn.commit()
         self._request_log_retention_days = request_log_retention_days
@@ -196,6 +205,8 @@ class CreditTracker:
             "fallback_cost_microusd": "INTEGER",
             "fallback_items_returned": "INTEGER",
             "fallback_items_failed": "INTEGER",
+            "fallback_reason": "TEXT",
+            "fallback_request_id": "TEXT",
         }
         for name, declaration in columns.items():
             if name not in existing:
@@ -237,6 +248,14 @@ class CreditTracker:
         return row[0] if row else 0
 
     @_locked
+    def get_cooldown_reason(self, key: str) -> str | None:
+        """Return the stored reason, including for expired cooldowns."""
+        row = self._conn.execute(
+            "SELECT reason FROM cooldown WHERE key_id = ?", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    @_locked
     def get_recent_requests(self, limit: int = 100) -> list[dict[str, object]]:
         """Return recent audit rows for diagnostics and tests.
 
@@ -253,11 +272,20 @@ class CreditTracker:
 
     @_locked
     def get_fallback_request_summary(self) -> dict[str, object]:
-        """Return completed fallback counts and reported costs for today/month."""
+        """Summarize fallback outcomes; unknown costs are not observed zeroes.
+
+        ``cost_usd`` retains its legacy zero-default sum. ``observed_cost_usd``
+        is None without observations; counts and ``cost_complete`` describe how
+        much of the succeeded fallback cost is known. Reasons default to
+        ``unknown`` for legacy audit rows. Each period also exposes
+        ``all_outcomes`` across every fallback-used row, including billed
+        failures, cancellations and abandoned requests.
+        """
         def totals(modifier: str) -> dict[str, object]:
             row = self._conn.execute(
                 """
-                SELECT COUNT(*), COALESCE(SUM(fallback_cost_microusd), 0)
+                SELECT COUNT(*), COALESCE(SUM(fallback_cost_microusd), 0),
+                       COUNT(fallback_cost_microusd)
                 FROM request_log
                 WHERE fallback_used = 1 AND status = 'succeeded'
                   AND datetime(created_at) >= datetime('now', ?)
@@ -274,10 +302,56 @@ class CreditTracker:
                 """,
                 (modifier,),
             ).fetchall()
+            reasons = self._conn.execute(
+                """
+                SELECT COALESCE(fallback_reason, 'unknown'), COUNT(*)
+                FROM request_log
+                WHERE fallback_used = 1 AND status = 'succeeded'
+                  AND datetime(created_at) >= datetime('now', ?)
+                GROUP BY COALESCE(fallback_reason, 'unknown')
+                """,
+                (modifier,),
+            ).fetchall()
+            all_rows = self._conn.execute(
+                """
+                SELECT COUNT(*), TOTAL(fallback_cost_microusd),
+                       COUNT(fallback_cost_microusd)
+                FROM request_log
+                WHERE fallback_used = 1
+                  AND datetime(created_at) >= datetime('now', ?)
+                """,
+                (modifier,),
+            ).fetchone()
+            statuses = self._conn.execute(
+                """
+                SELECT status, COUNT(*)
+                FROM request_log
+                WHERE fallback_used = 1
+                  AND datetime(created_at) >= datetime('now', ?)
+                GROUP BY status
+                """,
+                (modifier,),
+            ).fetchall()
             return {
+                "cost_scope": "successful_requests_only",
                 "completed": row[0],
                 "cost_usd": row[1] / 1_000_000,
+                "observed_cost_usd": row[1] / 1_000_000 if row[2] else None,
+                "cost_observed_requests": row[2],
+                "cost_unknown_requests": row[0] - row[2],
+                "cost_complete": row[0] == row[2],
                 "by_endpoint": {endpoint: count for endpoint, count in endpoints},
+                "by_reason": dict(reasons),
+                "all_outcomes": {
+                    "requests": all_rows[0],
+                    "observed_cost_usd": (
+                        all_rows[1] / 1_000_000 if all_rows[2] else None
+                    ),
+                    "cost_observed_requests": all_rows[2],
+                    "cost_unknown_requests": all_rows[0] - all_rows[2],
+                    "cost_complete": all_rows[0] == all_rows[2],
+                    "by_status": dict(statuses),
+                },
             }
 
         failed_today = self._conn.execute(
@@ -310,19 +384,23 @@ class CreditTracker:
         self._conn.commit()
 
     @_locked
-    def set_cooldown(self, key: str, until_ts: int) -> None:
+    def set_cooldown(
+        self, key: str, until_ts: int, reason: str | None = None
+    ) -> None:
         """Set the cooldown expiry timestamp for *key*.
 
-        ``until_ts`` is a unix timestamp. Any existing cooldown is replaced.
+        ``until_ts`` is a unix timestamp. Any existing cooldown and reason are
+        replaced; legacy two-argument calls clear the stored reason.
         """
         self._conn.execute(
             """
-            INSERT INTO cooldown (key_id, cooldown_until)
-            VALUES (?, ?)
+            INSERT INTO cooldown (key_id, cooldown_until, reason)
+            VALUES (?, ?, ?)
             ON CONFLICT (key_id)
-            DO UPDATE SET cooldown_until = excluded.cooldown_until
+            DO UPDATE SET cooldown_until = excluded.cooldown_until,
+                          reason = excluded.reason
             """,
-            (key, until_ts),
+            (key, until_ts, reason),
         )
         self._conn.commit()
 
@@ -390,25 +468,25 @@ class CreditTracker:
         error_code: str | None = None,
         fallback: Mapping[str, object] | None = None,
     ) -> None:
-        """Complete an audit row with outcome data."""
+        """Complete an audit row with outcome data.
+
+        ``fallback`` accepts provider, cost_usd, items_returned, items_failed,
+        reason and request_id. Missing or invalid costs remain SQL NULL.
+        """
         if status not in {"succeeded", "failed", "cancelled", "abandoned"}:
             raise ValueError(
                 "status must be 'succeeded', 'failed', 'cancelled' or 'abandoned'"
             )
         fallback = fallback or {}
-        cost_usd = fallback.get("cost_usd")
-        cost_microusd = (
-            math.ceil(float(cost_usd) * 1_000_000)
-            if isinstance(cost_usd, (int, float))
-            else None
-        )
+        cost_microusd = _observed_cost_microusd(fallback.get("cost_usd"))
         self._conn.execute(
             """
             UPDATE request_log
             SET completed_at = ?, status = ?, credits = ?, attempts = ?,
                 duration_ms = ?, error_code = ?, fallback_used = ?,
                 fallback_provider = ?, fallback_cost_microusd = ?,
-                fallback_items_returned = ?, fallback_items_failed = ?
+                fallback_items_returned = ?, fallback_items_failed = ?,
+                fallback_reason = ?, fallback_request_id = ?
             WHERE id = ?
             """,
             (
@@ -423,6 +501,8 @@ class CreditTracker:
                 cost_microusd,
                 fallback.get("items_returned"),
                 fallback.get("items_failed"),
+                fallback.get("reason"),
+                fallback.get("request_id"),
                 request_log_id,
             ),
         )
@@ -460,61 +540,6 @@ class CreditTracker:
         )
         self._conn.commit()
         return cursor.rowcount
-
-    @_locked
-    def reserve_fallback_cost(
-        self, amount_usd: float, daily_limit_usd: float
-    ) -> str | None:
-        """Atomically reserve budget and return its UTC day, or ``None``."""
-        amount = math.ceil(amount_usd * 1_000_000)
-        limit = math.floor(daily_limit_usd * 1_000_000)
-        day = _current_day()
-        try:
-            self._conn.execute("BEGIN IMMEDIATE")
-            row = self._conn.execute(
-                "SELECT microusd FROM fallback_spend WHERE day = ?",
-                (day,),
-            ).fetchone()
-            used = row[0] if row else 0
-            if used + amount > limit:
-                self._conn.rollback()
-                return None
-            self._conn.execute(
-                """
-                INSERT INTO fallback_spend (day, microusd) VALUES (?, ?)
-                ON CONFLICT(day) DO UPDATE SET microusd = microusd + excluded.microusd
-                """,
-                (day, amount),
-            )
-            self._conn.commit()
-            return day
-        except Exception:
-            self._conn.rollback()
-            raise
-
-    def settle_fallback_cost(
-        self, reservation_day: str, reserved_usd: float, actual_usd: float
-    ) -> None:
-        """Replace a reservation with the provider-reported actual cost."""
-        reserved = math.ceil(reserved_usd * 1_000_000)
-        actual = math.ceil(actual_usd * 1_000_000)
-        self._conn.execute(
-            """
-            UPDATE fallback_spend
-            SET microusd = MAX(0, microusd - ? + ?)
-            WHERE day = ?
-            """,
-            (reserved, actual, reservation_day),
-        )
-        self._conn.commit()
-
-    def get_fallback_spend(self) -> float:
-        """Return today's reserved and settled fallback spend in USD."""
-        row = self._conn.execute(
-            "SELECT microusd FROM fallback_spend WHERE day = ?",
-            (_current_day(),),
-        ).fetchone()
-        return (row[0] if row else 0) / 1_000_000
 
     @_locked
     def close(self) -> None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from urllib.parse import urlsplit
+
 from pydantic import computed_field, model_validator
 from pydantic_settings import BaseSettings
 
@@ -16,11 +18,9 @@ class Settings(BaseSettings):
     # Monthly credit budget per key (free tier = 1000)
     credits_per_key: int = 1000
 
-    # Hours to skip a key after Tavily returns 429 on it. After the cooldown
-    # expires the key is probed again; if it 429s again, cooldown re-extends.
-    # Survives monthly rollover so a stale 429 doesn't lock the key out of the
-    # new period — we always re-probe instead.
+    # Quota cooldown survives monthly rollover and is periodically re-probed.
     cooldown_hours: float = 24.0
+    rate_limit_cooldown_seconds: int = 60
 
     # Key selection strategy
     routing_strategy: str = "round-robin"
@@ -61,16 +61,8 @@ class Settings(BaseSettings):
 
     # Optional search/extract fallback used when every Tavily key is unavailable.
     fallback_enabled: bool = False
-    dataforseo_auth: str = ""
-    dataforseo_base_url: str = "https://api.dataforseo.com/v3"
-    dataforseo_location_name: str = "Amsterdam,North Holland,Netherlands"
-    jina_scraper_base_url: str = "http://100.119.183.110:9567"
-    fallback_content_max_chars: int = 12_000
-    fallback_extract_total_max_chars: int = 6_000
-    fallback_daily_cost_limit_usd: float = 1.0
-    fallback_max_concurrency: int = 2
-    fallback_max_cost_per_search_usd: float = 0.02
-    jina_max_response_bytes: int = 1_100_000
+    serp_fallback_url: str = ""
+    serp_fallback_timeout_seconds: float = 200.0
 
     model_config = {
         "env_prefix": "",
@@ -97,8 +89,8 @@ class Settings(BaseSettings):
             )
         if self.audit_max_text_chars < 256:
             raise ValueError("AUDIT_MAX_TEXT_CHARS must be at least 256")
-        if self.audit_retention_days < 1:
-            raise ValueError("AUDIT_RETENTION_DAYS must be at least 1")
+        if self.audit_retention_days < 0:
+            raise ValueError("AUDIT_RETENTION_DAYS cannot be negative (0 disables pruning)")
         if not 0 <= self.audit_busy_timeout_seconds <= 1:
             raise ValueError("AUDIT_BUSY_TIMEOUT_SECONDS must be between 0 and 1")
         if self.session_burst_limit < 0:
@@ -108,13 +100,38 @@ class Settings(BaseSettings):
             or self.session_burst_window_seconds <= 0
         ):
             raise ValueError("SESSION_BURST_WINDOW_SECONDS must be greater than 0")
-        if self.fallback_enabled:
-            if not self.dataforseo_auth:
-                raise ValueError(
-                    "Fallback is enabled but DATAFORSEO_AUTH is missing"
-                )
-            if self.fallback_extract_total_max_chars < 1_000:
-                raise ValueError(
-                    "FALLBACK_EXTRACT_TOTAL_MAX_CHARS must be at least 1000"
-                )
+        if not self.api_keys:
+            raise ValueError("TAVILY_API_KEYS must contain at least one key")
+        if self.credits_per_key < 0:
+            raise ValueError("CREDITS_PER_KEY cannot be negative")
+        if not math.isfinite(self.cooldown_hours) or self.cooldown_hours <= 0:
+            raise ValueError("COOLDOWN_HOURS must be finite and greater than 0")
+        if not 1 <= self.rate_limit_cooldown_seconds <= 3600:
+            raise ValueError("RATE_LIMIT_COOLDOWN_SECONDS must be between 1 and 3600")
+        if (
+            not math.isfinite(self.serp_fallback_timeout_seconds)
+            or not 1 <= self.serp_fallback_timeout_seconds <= 600
+        ):
+            raise ValueError("SERP_FALLBACK_TIMEOUT_SECONDS must be finite and between 1 and 600")
+        if self.serp_fallback_url:
+            parsed = urlsplit(self.serp_fallback_url)
+            try:
+                port = parsed.port
+            except ValueError:
+                raise ValueError("SERP_FALLBACK_URL has an invalid port") from None
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+                or any(character.isspace() for character in self.serp_fallback_url)
+                or (port is not None and port < 1)
+            ):
+                raise ValueError("SERP_FALLBACK_URL must be an HTTP(S) origin without credentials, path or query")
+            self.serp_fallback_url = self.serp_fallback_url.rstrip("/")
+        if self.fallback_enabled and not self.serp_fallback_url:
+            raise ValueError("FALLBACK_ENABLED=true requires SERP_FALLBACK_URL; embedded fallback was removed")
         return self

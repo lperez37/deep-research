@@ -294,6 +294,7 @@ class TestGetStatus:
 
         assert cooled["in_cooldown"] is True
         assert cooled["cooldown_until"] > int(time.time())
+        assert cooled["cooldown_reason"] == "rate_limited"
 
     def test_status_values(self) -> None:
         router, tracker = _make_router(credits_per_key=1000)
@@ -339,6 +340,7 @@ class TestGetStatus:
             assert status["used"] == 0
             assert status["remaining"] == 500
             assert status["utilization_pct"] == 0
+            assert "cooldown_reason" not in status
 
 
 # ---------------------------------------------------------------------------
@@ -411,3 +413,52 @@ class TestConcurrency:
 
         # Total reported usage on KEYS[0] should be 20 (1 credit x 20 calls).
         assert tracker.get_usage(KEYS[0]) == 20
+
+
+class TestMarkUnavailable:
+    @pytest.mark.parametrize("reason", ["quota_exhausted", "rate_limited", "invalid_key"])
+    async def test_records_reason_and_exact_duration_without_charging(
+        self, monkeypatch, reason
+    ) -> None:
+        monkeypatch.setattr("deep_research.router.time.time", lambda: 1_800_000_000)
+        router, tracker = _make_router()
+        tracker.add_usage(KEYS[0], 7)
+
+        await router.mark_unavailable(KEYS[0], seconds=60, reason=reason)
+
+        assert tracker.get_cooldown(KEYS[0]) == 1_800_000_060
+        assert tracker.get_cooldown_reason(KEYS[0]) == reason
+        assert tracker.get_usage(KEYS[0]) == 7
+        assert await router.get_key() == KEYS[1]
+        assert router.get_status()[0]["cooldown_reason"] == reason
+
+    async def test_backward_compatible_rate_limit_uses_configured_duration(self) -> None:
+        router, tracker = _make_router(cooldown_hours=2)
+        before = int(time.time())
+        await router.mark_rate_limited(KEYS[0])
+        assert before + 7200 <= tracker.get_cooldown(KEYS[0]) <= int(time.time()) + 7200
+        assert tracker.get_cooldown_reason(KEYS[0]) == "rate_limited"
+
+    async def test_expired_reason_is_not_exposed_in_status(self, monkeypatch) -> None:
+        router, tracker = _make_router()
+        monkeypatch.setattr("deep_research.router.time.time", lambda: 1_800_000_000)
+        await router.mark_unavailable(KEYS[0], seconds=1, reason="quota_exhausted")
+        monkeypatch.setattr("deep_research.router.time.time", lambda: 1_800_000_001)
+        status = router.get_status()[0]
+        assert "cooldown_reason" not in status
+        assert status["cooldown_until"] == 0
+        assert status["in_cooldown"] is False
+        assert tracker.get_cooldown_reason(KEYS[0]) == "quota_exhausted"
+        assert await router.get_key() == KEYS[0]
+
+    async def test_zero_seconds_leaves_key_eligible(self) -> None:
+        router, _ = _make_router()
+        await router.mark_unavailable(KEYS[0], seconds=0, reason="rate_limited")
+        assert await router.get_key() == KEYS[0]
+
+    @pytest.mark.parametrize("seconds", [-1, 1.5, True, "60"])
+    async def test_invalid_duration_is_rejected(self, seconds) -> None:
+        router, tracker = _make_router()
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            await router.mark_unavailable(KEYS[0], seconds=seconds, reason="quota_exhausted")
+        assert tracker.get_cooldown(KEYS[0]) == 0

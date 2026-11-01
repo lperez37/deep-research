@@ -9,8 +9,10 @@ import json
 import logging
 import sys
 import time
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import httpx
 from fastmcp import Context, FastMCP
@@ -21,8 +23,9 @@ from deep_research.auth import ConfiguredTokenVerifier
 from deep_research.burst import SessionBurstLimiter
 from deep_research.config import Settings
 from deep_research.credits import CreditTracker, estimate_credits
-from deep_research.fallback import SearchFallback
+from deep_research.fallback_service import RoutedToolError, audit_metadata, run_fallback
 from deep_research.router import KeyRouter
+from deep_research.serp_fallback import SerpFallbackClient, SerpFallbackError
 from deep_research.tavily_client import TavilyAPIError, TavilyClient
 
 logger = logging.getLogger("deep-research")
@@ -57,21 +60,40 @@ burst_limiter = SessionBurstLimiter(
 )
 
 auth = ConfiguredTokenVerifier(settings.auth_token) if settings.auth_token else None
-fallback = SearchFallback(
-    dataforseo_auth=settings.dataforseo_auth,
-    dataforseo_base_url=settings.dataforseo_base_url,
-    location_name=settings.dataforseo_location_name,
-    jina_base_url=settings.jina_scraper_base_url,
-    content_max_chars=settings.fallback_content_max_chars,
-    extract_total_max_chars=settings.fallback_extract_total_max_chars,
-    tracker=tracker,
-    daily_cost_limit_usd=settings.fallback_daily_cost_limit_usd,
-    max_concurrency=settings.fallback_max_concurrency,
-    max_cost_per_search_usd=settings.fallback_max_cost_per_search_usd,
-    jina_max_response_bytes=settings.jina_max_response_bytes,
-) if settings.fallback_enabled else None
+serp_client = (
+    SerpFallbackClient(settings.serp_fallback_url, settings.serp_fallback_timeout_seconds)
+    if settings.fallback_enabled else None
+)
 
-mcp = FastMCP(name="deep-research", auth=auth)
+
+@asynccontextmanager
+async def _lifespan(_server):
+    """Close HTTP pools on shutdown; reopen for subsequent in-process sessions."""
+    global client, serp_client
+    if isinstance(client, TavilyClient) and client.is_closed:
+        client = TavilyClient(base_url=settings.tavily_base_url)
+    if isinstance(serp_client, SerpFallbackClient) and serp_client.is_closed:
+        serp_client = SerpFallbackClient(
+            settings.serp_fallback_url, settings.serp_fallback_timeout_seconds
+        )
+    try:
+        yield {}
+    finally:
+        for current in (client, serp_client):
+            if current is not None and hasattr(current, "close"):
+                await current.close()
+
+
+mcp = FastMCP(
+    name="deep-research", auth=auth, lifespan=_lifespan,
+    instructions=(
+        "Tavily is primary. If a response contains _fallback.activated=true, "
+        "explicitly disclose to the user that fallback was used, why, and which "
+        "provider supplied the results. Do not describe fallback output as Tavily "
+        "output. Preserve partial-result and truncation warnings. Never repeat "
+        "a paid fallback search merely to resolve omitted Google redirects."
+    ),
+)
 
 
 # ── internal routing ───────────────────────────────────────────
@@ -102,7 +124,10 @@ async def _route_request(endpoint: str, params: dict, ctx: Context) -> dict:
             attempts += 1
             try:
                 result = await client.request(endpoint, key, params)
-                actual = result.get("usage", {}).get("credits", estimated)
+                usage = result.get("usage")
+                actual = usage.get("credits") if isinstance(usage, dict) else None
+                if type(actual) is not int or actual < 0:
+                    actual = estimated
                 credits_used = actual
                 upstream_succeeded = True
                 await router.report_usage(key, actual)
@@ -116,38 +141,36 @@ async def _route_request(endpoint: str, params: dict, ctx: Context) -> dict:
                 )
                 return result
             except TavilyAPIError as exc:
-                if exc.status_code == 429:
+                if exc.status_code in {429, 432, 433, 434}:
+                    seconds = (
+                        max(1, min(exc.retry_after or settings.rate_limit_cooldown_seconds, 3600))
+                        if exc.status_code in {429, 434}
+                        else max(1, round(settings.cooldown_hours * 3600))
+                    )
                     logger.warning(
-                        "Key %s...%s hit 429 — cooling down for %sh",
+                        "Key %s...%s hit %s — cooling down for %ss",
                         key[:8],
                         key[-4:],
-                        settings.cooldown_hours,
+                        exc.status_code,
+                        seconds,
                     )
-                    await router.mark_rate_limited(key)
-                    last_rate_limit_error = exc
-                    continue
-                raise
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == 429:
-                    logger.warning(
-                        "Key %s...%s hit 429 — cooling down for %sh",
-                        key[:8],
-                        key[-4:],
-                        settings.cooldown_hours,
+                    await router.mark_unavailable(
+                        key, seconds=seconds, reason=f"tavily_{exc.status_code}"
                     )
-                    await router.mark_rate_limited(key)
                     last_rate_limit_error = exc
                     continue
                 raise
 
         if endpoint in {"search", "extract"} and settings.fallback_enabled:
+            reason, detail, status_code = await _fallback_reason(last_rate_limit_error)
             fallback_audit = {
-                "provider": (
-                    "dataforseo" if endpoint == "search" else "jina"
-                )
+                "provider": "serp-tavily-fallback", "reason": reason,
+                "request_id": str(uuid4()),
             }
-            result = await _run_fallback(endpoint, params)
-            fallback_audit.update(_fallback_audit_metadata(endpoint, result))
+            result = await run_fallback(
+                serp_client, endpoint, params, reason, detail, status_code, fallback_audit
+            )
+            fallback_audit.update(audit_metadata(endpoint, result))
             credits_used = 0
             upstream_succeeded = True
             result["_credits_remaining"] = await _credits_summary()
@@ -160,6 +183,14 @@ async def _route_request(endpoint: str, params: dict, ctx: Context) -> dict:
                 fallback=fallback_audit,
             )
             return result
+        if endpoint in {"crawl", "map"}:
+            _, detail, _ = await _fallback_reason(last_rate_limit_error)
+            message = f"tavily-{endpoint} is unavailable: {detail}. Crawl and map have no fallback."
+            if settings.fallback_enabled:
+                message += " Search and extraction remain supported through serp-tavily-fallback."
+            raise RoutedToolError(
+                message, _error_code(last_rate_limit_error) if last_rate_limit_error else "RuntimeError"
+            )
         if last_rate_limit_error is not None:
             raise last_rate_limit_error
         raise RuntimeError("All API keys are exhausted or in cooldown")
@@ -196,17 +227,17 @@ async def _route_request(endpoint: str, params: dict, ctx: Context) -> dict:
         raise
 
 
-async def _run_fallback(endpoint: str, params: dict) -> dict:
-    """Run a configured fallback after Tavily becomes unavailable."""
-    if fallback is None:
-        raise RuntimeError("Search fallback is not initialized")
-    reason = "All Tavily API keys are exhausted or in cooldown"
-    logger.warning("%s; activating %s fallback", reason, endpoint)
-    if endpoint == "search":
-        return await fallback.search(params["query"], params, reason)
-    if endpoint == "extract":
-        return await fallback.extract(params["urls"], params, reason)
-    raise RuntimeError(f"No fallback is available for {endpoint}")
+async def _fallback_reason(last_error) -> tuple[str, str, int | None]:
+    """Keep zero local credits distinct from provider rejection and cooldown."""
+    code = getattr(last_error, "status_code", None)
+    if code in {432, 433}:
+        return "tavily_quota_exceeded", f"Tavily quota exhausted (HTTP {code}); no usable key remains", code
+    if code in {429, 434}:
+        return "tavily_rate_limited", f"Tavily rate/capacity limit (HTTP {code}); no usable key remains", code
+    statuses = await router.get_status_async()
+    if all(item["remaining"] == 0 for item in statuses):
+        return "credits_exhausted", "all locally tracked Tavily credits are exhausted", None
+    return "keys_in_cooldown", "no Tavily key is usable; remaining keys are exhausted or cooling down", None
 
 
 # ── tools (Tavily MCP interface, minus research) ───────────────
@@ -597,23 +628,46 @@ async def tavily_map(
 async def credit_status() -> dict:
     """Show remaining Tavily API credits across all configured keys, including per-key and total utilization percentage."""
     keys = await router.get_status_async()
+    fallback_requests = await asyncio.to_thread(tracker.get_fallback_request_summary)
     total_remaining = sum(k["remaining"] for k in keys)
     total_limit = sum(k["limit"] for k in keys)
     total_used = sum(k["used"] for k in keys)
     total_utilization = (
         round(total_used / total_limit * 100, 1) if total_limit > 0 else 0
     )
-    return {
+    result = {
         "keys": keys,
         "total_used": total_used,
         "total_remaining": total_remaining,
         "total_limit": total_limit,
         "total_utilization_pct": total_utilization,
         "fallback_enabled": settings.fallback_enabled,
-        "fallback_spend_today_usd": tracker.get_fallback_spend(),
-        "fallback_daily_limit_usd": settings.fallback_daily_cost_limit_usd,
-        "fallback_requests": tracker.get_fallback_request_summary(),
+        "usable_keys": sum(k["remaining"] > 0 and not k["in_cooldown"] for k in keys),
+        "fallback_backend": "serp-tavily-fallback" if settings.fallback_enabled else None,
+        "fallback_supported_tools": ["tavily-search", "tavily-extract"],
+        "fallback_requests": fallback_requests,
+        "fallback_cost_scope": "Observed by this deep-research instance; not the service ledger or provider invoice",
+        "fallback_monetary_caps": False,
     }
+    if settings.fallback_enabled and serp_client is not None:
+        try:
+            async with asyncio.timeout(3):
+                status = await serp_client.status()
+            result["fallback_service"] = {
+                "reachable": True,
+                "version": status.get("service", {}).get("version"),
+                "accounting_day": status.get("time", {}).get("accounting_day"),
+                "cost_scope": "Entire shared fallback service, all callers",
+                "costs": {
+                    key: value for key, value in status.get("costs", {}).items()
+                    if key in {"today", "month_to_date", "history", "open_attempts"}
+                },
+            }
+        except (SerpFallbackError, TimeoutError, ValueError, TypeError, AttributeError) as exc:
+            result["fallback_service"] = {
+                "reachable": False, "error": getattr(exc, "code", "status_unavailable")
+            }
+    return result
 
 
 # ── helpers ────────────────────────────────────────────────────
@@ -731,28 +785,13 @@ def _finish_audit_sync(
 
 def _error_code(exc: Exception) -> str:
     """Return a bounded, non-sensitive failure code for the audit row."""
+    if isinstance(exc, RoutedToolError):
+        return exc.audit_code
     if isinstance(exc, TavilyAPIError):
         return f"tavily_http_{exc.status_code}"
     if isinstance(exc, httpx.HTTPStatusError):
         return f"http_{exc.response.status_code}"
     return type(exc).__name__[:128]
-
-
-def _fallback_audit_metadata(endpoint: str, result: dict) -> dict[str, object]:
-    """Extract bounded fallback outcome fields from a successful response."""
-    metadata = result.get("_fallback") or {}
-    costs = metadata.get("cost_usd") or {}
-    if endpoint == "search":
-        returned = metadata.get("sources_returned", 0)
-        failed = metadata.get("scrape_failures", 0)
-    else:
-        returned = metadata.get("urls_returned", 0)
-        failed = metadata.get("urls_failed", 0)
-    return {
-        "cost_usd": costs.get("total", 0.0),
-        "items_returned": int(returned),
-        "items_failed": int(failed),
-    }
 
 
 def _audit_target(params: dict) -> str | None:
@@ -836,9 +875,8 @@ def _strip_none(d: dict) -> dict:
 async def _credits_summary() -> str:
     """One-line credit summary appended to every tool response."""
     statuses = await router.get_status_async()
-    total_used = sum(s["used"] for s in statuses)
     total_limit = sum(s["limit"] for s in statuses)
-    total_remaining = total_limit - total_used
+    total_remaining = sum(s["remaining"] for s in statuses)
     pct = round(total_remaining / total_limit * 100, 1) if total_limit > 0 else 0
     return f"{total_remaining}/{total_limit} credits remaining ({pct}%)"
 

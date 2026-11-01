@@ -1,5 +1,7 @@
 # deep-research
 
+**Last updated:** 2026-11-01
+
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![MCP](https://img.shields.io/badge/protocol-MCP-purple)
@@ -12,24 +14,43 @@ Tavily gives you 1,000 API credits per month on their free tier. That runs out f
 
 This project solves that by running a lightweight gateway that spreads requests across multiple free-tier Tavily accounts. Two accounts give you 2,000 credits/month. Five give you 5,000. You get the same Tavily tools with the same parameters and the same response format, but your credits last much longer.
 
-The `tavily-research` endpoint is deliberately excluded. A single research call can burn 15 to 250 credits, which would drain your free budget in a handful of requests. The four remaining tools (search, extract, crawl, map) cost 1-2 credits each and cover the vast majority of use cases.
+The `tavily-research` endpoint is deliberately excluded. A single research call can burn 15 to 250 credits, which would drain your free budget in a handful of requests. The four remaining tools (search, extract, crawl, map) cover most use cases; costs depend on depth and the number of URLs/pages.
 
 ## How it works
 
-deep-research is a [FastMCP](https://github.com/jlowin/fastmcp) server that exposes the same MCP tools as the official Tavily MCP server. When a tool is called, it picks the next API key from a round-robin rotation, skipping any key that has used up its monthly budget. If Tavily returns a 429 (rate limit), the key is marked as exhausted and the request is retried with the next key.
+deep-research is a [FastMCP](https://github.com/jlowin/fastmcp) server that exposes the same MCP tools as the official Tavily MCP server. It selects keys round-robin, skipping exhausted or cooling-down keys. Tavily HTTP 429/434 triggers a short cooldown (`RATE_LIMIT_COOLDOWN_SECONDS=60`, or `Retry-After` clamped to 1–3600 seconds); quota responses 432/433 trigger `COOLDOWN_HOURS=24`. These responses rotate to another usable key without inflating local credit usage. When all local balances are zero, no Tavily request is made.
 
-Credit usage and attributed request events are tracked in SQLite. Every response includes the remaining credit budget so you can see consumption in real time.
+Credit usage and attributed request events are tracked in SQLite. All Tavily requests internally set `include_usage=true`; valid reported credits are used for accounting, with estimates when usage is missing or invalid. Successful tool responses include the remaining Tavily credit budget.
 
-An optional fallback can keep search and extraction available after every
-Tavily key is exhausted or cooling down. Search makes one bounded DataForSEO
-request, with one retry only for connection failures or zero-cost transient task
-errors, and returns ranked Google organic snippets directly. Extraction fetches
-bounded page content directly through a Jina Reader proxy. There are no extra
-model calls or search-time page scrapes. Fallback responses identify themselves
-and include a cost breakdown.
+Optional fallback delegates **search and extract only** to the separate
+`serp-tavily-fallback` service after all Tavily keys are exhausted or unavailable
+through quota/rate cooldowns. Tavily outages, authentication failures (401), and
+invalid input do **not** trigger fallback. Crawl and map never fall back.
 
-The fallback location is always Amsterdam. A `country` requested by the client
-is ignored only during fallback and is echoed in fallback metadata for clarity.
+The adapter sends one request to `/v1/search` or `/v1/fetch`, with no retries of
+potentially billed work, even after a timeout or an error marked retryable.
+The service has **no monetary caps**. Search has been observed around 40 seconds;
+this is not a latency guarantee. The default client deadline is 200 seconds.
+Fallback is disabled by default; see [SETUP.md](SETUP.md) for safe cutover.
+
+Fallback responses start with `_fallback_notice` (`FALLBACK USED: … NOT Tavily`)
+and include structured `_fallback` provenance: provider, trigger reason, service
+request ID, reported USD cost, ignored/approximated options, and service warnings.
+Unknown costs remain `null`, never a claimed zero. Search content is Google
+organic **snippets**, not full page text or a Tavily answer. Service defaults
+govern location and extraction budgets; compatible country/date/domain options
+are forwarded, and unsupported options are identified in metadata.
+
+The service resolves Google redirect links; unresolved/failed conversions are
+omitted with partial-result warnings and redirect counts. Never invent target
+URLs or repeat a paid search just to recover omitted redirects. Extraction
+preserves service truncation, per-URL failures and warnings. With
+`include_raw_content`, search optionally fetches only its top three results under
+a separate 35-second best-effort deadline; enrichment failure keeps the snippets
+and leaves uncertain total cost `null`. This is an additional fetch, not a retry.
+
+Tool names, schemas and descriptions remain unchanged. MCP initialize instructions
+require agents to disclose fallback use, the reason, and the actual provider.
 
 ```
 Client (Claude Code, etc.)
@@ -39,10 +60,11 @@ deep-research gateway (port 8087)
     |
     |-- round-robin key selection
     |-- credit tracking (SQLite)
-    |-- 429 retry with key rotation
+    |-- quota/rate cooldown with key rotation
     |
-    v
-api.tavily.com
+    |-- primary: api.tavily.com
+    `-- all keys unavailable, search/extract only:
+        serp-tavily-fallback (/v1/search, /v1/fetch)
 ```
 
 ## Quick start
@@ -53,20 +75,28 @@ Create one or more free accounts at [tavily.com](https://tavily.com). Each gives
 
 ### 2. Deploy with Docker
 
+For a new installation only; an existing production database requires the
+[backup and cutover checklist](SETUP.md#service-fallback-cutover-no-data-destruction).
+Do not overwrite an existing `.env` with placeholders.
+
 ```bash
 git clone https://github.com/lperez37/deep-research.git
 cd deep-research
 
 # Add your keys and generate a bearer token. Save the printed token for clients.
 AUTH_TOKEN="$(openssl rand -hex 32)"
-printf 'TAVILY_API_KEYS=tvly-key1,tvly-key2\nAUTH_TOKEN=%s\n' "$AUTH_TOKEN" > .env
+umask 077
+printf 'TAVILY_API_KEYS=tvly-key1,tvly-key2\nAUTH_TOKEN=%s\nAUDIT_RETENTION_DAYS=0\n' "$AUTH_TOKEN" > .env
 printf 'Bearer token: %s\n' "$AUTH_TOKEN"
 
 # Start the server
 docker compose up -d
 ```
 
-The MCP endpoint is now at `http://your-host:8087/mcp`.
+Compose publishes to localhost by default. For remote Tailnet access set
+`BIND_HOST` to the host's Tailnet IP in `.env`; the MCP endpoint is then
+`http://your-host:8087/mcp`. Production uses `AUDIT_RETENTION_DAYS=0` to preserve
+all audit history; the application default remains 90 days.
 
 Use plain HTTP only across an encrypted private network such as Tailscale. Put
 the service behind an HTTPS reverse proxy before exposing it to the public
@@ -114,15 +144,17 @@ claude mcp list
 
 ## Tools
 
-| Tool | What it does | Cost |
+| Tool | What it does | Estimated Tavily cost |
 |------|-------------|------|
 | `tavily-search` | Web search with snippets and source URLs | 1 credit (basic) / 2 (advanced) |
-| `tavily-extract` | Extract page content from URLs | 1 per 5 URLs |
-| `tavily-crawl` | Crawl a site with configurable depth | 1 per 5 pages |
-| `tavily-map` | Discover a site's URL structure | 1 per 10 pages |
+| `tavily-extract` | Extract page content from URLs | 1 per 5 URLs (basic) / 2 (advanced) |
+| `tavily-crawl` | Crawl a site with configurable depth | 1 per 5 pages (basic) / 2 (advanced) |
+| `tavily-map` | Discover a site's URL structure | 1 per 10 pages; 2 with instructions |
 | `credit-status` | Check remaining credits per key | free |
 
-Every response includes a `_credits_remaining` field like `"1942/2000 credits remaining (97.1%)"`.
+Successful search/extract/crawl/map responses include `_credits_remaining`, e.g.
+`"1942/2000 credits remaining (97.1%)"`. Reported Tavily usage takes precedence
+over estimates; fallback costs are separate USD charges, not Tavily credits.
 
 ## Configuration
 
@@ -134,6 +166,8 @@ override is enabled.
 |----------|---------|-------------|
 | `TAVILY_API_KEYS` | -- | Comma-separated API keys |
 | `CREDITS_PER_KEY` | `1000` | Monthly budget per key |
+| `COOLDOWN_HOURS` | `24` | Quota cooldown for Tavily 432/433 |
+| `RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Short cooldown for 429/434; `Retry-After` overrides, clamped to 1–3600 seconds |
 | `DB_PATH` | `/data/credits.db` | SQLite database path |
 | `TRANSPORT` | `stdio` | `stdio`, `http`, or `sse` |
 | `HOST` | `0.0.0.0` | Listen address |
@@ -142,21 +176,20 @@ override is enabled.
 | `ALLOW_UNAUTHENTICATED_HTTP` | `false` | Explicit development-only network auth override |
 | `TRUST_PROXY_HEADERS` | `false` | Trust the first `X-Forwarded-For` address for audit attribution. Enable only behind a trusted proxy |
 | `AUDIT_MAX_TEXT_CHARS` | `8192` | Maximum persisted query or instruction length |
-| `AUDIT_RETENTION_DAYS` | `90` | Automatic completed-row retention |
+| `AUDIT_RETENTION_DAYS` | `90` | Automatic completed-row retention; `0` disables pruning, not auditing. Production must use `0` |
 | `AUDIT_BUSY_TIMEOUT_SECONDS` | `0.1` | Maximum SQLite lock wait for request audit writes |
 | `SESSION_BURST_LIMIT` | `5` | Metered calls allowed per MCP session window (`0` disables) |
 | `SESSION_BURST_WINDOW_SECONDS` | `60` | Rolling session burst window in seconds |
-| `FALLBACK_ENABLED` | `false` | Enable the search/extract exhaustion fallback |
-| `DATAFORSEO_AUTH` | empty | Base64 DataForSEO `login:password` value |
-| `DATAFORSEO_LOCATION_NAME` | `Amsterdam,North Holland,Netherlands` | Google SERP location |
-| `JINA_SCRAPER_BASE_URL` | `http://100.119.183.110:9567` | Jina Reader proxy URL |
-| `FALLBACK_CONTENT_MAX_CHARS` | `12000` | Maximum returned Jina content characters per source |
-| `FALLBACK_EXTRACT_TOTAL_MAX_CHARS` | `6000` | Aggregate Jina content budget shared across extracted URLs |
-| `FALLBACK_DAILY_COST_LIMIT_USD` | `1.00` | Durable UTC daily fallback spending ceiling |
-| `FALLBACK_MAX_CONCURRENCY` | `2` | Maximum simultaneous fallback pipelines |
-| `FALLBACK_MAX_COST_PER_SEARCH_USD` | `0.02` | Reserved upper cost bound per search; higher estimated requests are rejected before submission |
-| `JINA_MAX_RESPONSE_BYTES` | `1100000` | Hard router-side Jina response byte limit |
+| `FALLBACK_ENABLED` | `false` | Enable service fallback for search/extract only |
+| `SERP_FALLBACK_URL` | empty | Required when enabled: HTTP(S) origin only, no credentials/path/query/fragment; preferred container-reachable origin `http://100.119.183.110:8090` |
+| `SERP_FALLBACK_TIMEOUT_SECONDS` | `200` | Request deadline, allowed range 1–600 seconds; optional raw enrichment has its own 35-second deadline |
 | `BIND_HOST` | `127.0.0.1` | Docker-published host address; use a Tailnet IP remotely |
+
+No bearer token is sent to the fallback service: its Tailnet boundary controls
+access. This does **not** remove `AUTH_TOKEN` from the deep-research MCP endpoint.
+Provider credentials, redirect resolution, fetch concurrency and content budgets
+belong to the separate service. Legacy embedded DataForSEO/Jina and local
+fallback spending-cap settings are retired, not active safeguards.
 
 ## Request audit log
 
@@ -174,7 +207,7 @@ The log contains:
 - requester ID, hostname, application and application version
 - source IP and user agent for HTTP requests
 - success, failure, cancellation or abandoned status, Tavily credits, attempts, duration and a bounded error code
-- fallback provider, reported USD cost, returned-item count and failed-item count
+- fallback provider, trigger reason, service request ID, reported USD cost (nullable), returned-item count and failed-item count
 
 An HTTP client disconnect does not necessarily cancel work already accepted by
 FastMCP. If Tavily completes after a disconnect, the row records the upstream
@@ -207,9 +240,14 @@ instructions are capped at `AUDIT_MAX_TEXT_CHARS` characters. Truncated values
 include a SHA-256 fingerprint of the complete input. The SQLite database and
 live WAL sidecars are restricted to owner access (`0600`).
 
-`credit-status` includes completed fallback counts for today and the current
-month, grouped by tool, plus reported fallback cost and today's failed fallback
-attempt count.
+`credit-status` includes `usable_keys`, `fallback_backend` (the service name when
+enabled), and `fallback_requests` for today/month grouped by tool. These counts
+and reported costs are **local observations**, not the shared service ledger or
+provider invoice. Success-only figures are explicitly scoped; `all_outcomes`
+also includes known costs and unknown outcomes from failed or cancelled calls.
+`fallback_service` separately reads the shared service's passive
+status with a three-second timeout; failure never prevents Tavily credit display.
+Shared service costs cover all callers. No local monetary cap is enforced.
 
 Queries and source IP addresses can contain personal or confidential data. The
 audit log is therefore not exposed as an MCP tool. Inspect it only through
@@ -218,17 +256,21 @@ controlled database access and apply retention appropriate to your environment:
 ```bash
 # Inspect the named Compose volume through the shipped Python runtime.
 docker compose exec deep-research /app/.venv/bin/python -c \
-  "import json,sqlite3; c=sqlite3.connect('/data/credits.db'); print(json.dumps(c.execute('SELECT created_at, application, hostname, endpoint, query, status FROM request_log ORDER BY id DESC LIMIT 20').fetchall(), indent=2))"
-
-# Example 90-day policy. Run VACUUM separately if space must be reclaimed.
-docker compose exec deep-research /app/.venv/bin/python -c \
-  "import sqlite3; c=sqlite3.connect('/data/credits.db'); n=c.execute(\"DELETE FROM request_log WHERE julianday(created_at) < julianday('now', '-90 days')\").rowcount; c.commit(); print(f'deleted {n} rows')"
+  "import json,sqlite3; c=sqlite3.connect('file:/data/credits.db?mode=ro', uri=True); print(json.dumps(c.execute('SELECT created_at, application, hostname, endpoint, query, status FROM request_log ORDER BY id DESC LIMIT 20').fetchall(), indent=2))"
 ```
 
-Completed rows older than `AUDIT_RETENTION_DAYS` are deleted on startup and by
-daily maintenance while the service remains running, with a default retention
-of 90 days. Rows left in `started` for more than 24 hours are classified as
-`abandoned` before retention is applied.
+The application default is 90 days: completed rows older than
+`AUDIT_RETENTION_DAYS` are pruned at startup and daily maintenance. **Production
+must explicitly set `AUDIT_RETENTION_DAYS=0` before the first cutover startup**:
+zero retains history and keeps auditing enabled. Rows left `started` for more
+than 24 hours can still be classified `abandoned`, without deleting them.
+
+Cutover must not destroy data. Keep the existing SQLite volume and historical
+`fallback_spend` table untouched. Existing-schema changes are additive only:
+`cooldown.reason`, `request_log.fallback_reason` and
+`request_log.fallback_request_id`. Take an online SQLite backup and preserve the
+current image before recreating **only** deep-research; never remove its volume
+or modify the SERP service. See the [cutover checklist](SETUP.md#service-fallback-cutover-no-data-destruction).
 
 ## Authentication
 

@@ -1,0 +1,16 @@
+{
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "query": "public web research",
+  "results": [
+    {"rank": 1, "serp_rank": 1, "title": "Example research", "url": "https://example.com/research", "url_status": "direct", "redirect_url": null, "host": "example.com", "host_source": "url", "site_name": "Example", "snippet": "A public research reference.", "published_at": "2026-10-31T09:00:00Z", "score": 1.0},
+    {"rank": 2, "serp_rank": 2, "title": "Resolved reference", "url": "https://example.org/reference", "url_status": "resolved", "redirect_url": "https://google.com/goto?url=CAES1", "host": "example.org", "host_source": "url", "site_name": "Example Org", "snippet": "A resolved public reference.", "published_at": null, "score": 0.95}
+  ],
+  "meta": {
+    "duration_ms": 60120, "cost_usd": 0.002, "provider": "dataforseo", "warnings": ["partial_results", "redirects_pending_dropped", "redirects_failed_dropped"],
+    "cost_estimate_usd": 0.002, "pages": 1, "depth": 10, "keyword": "public web research", "operator_multiplier": 1,
+    "location_name": "Netherlands", "country": "NL", "language_code": "en", "date_filter": {"after": null, "before": null},
+    "attempts": 1, "retries": {"connect": 0, "transient_free": 0, "billed": 0}, "provider_status_code": 20000,
+    "items": {"organic_seen": 4, "non_organic_skipped": 0, "malformed_skipped": 0, "unsafe_dropped": 0, "duplicate_dropped": 0, "domain_filtered": 0, "redirect_pending_dropped": 1, "redirect_failed_dropped": 1},
+    "redirects": {"found": 3, "resolved": 1, "resolved_from_cache": 1, "pending": 1, "failed": 1, "dropped_pending": 1, "dropped_failed": 1, "wait_budget_ms": 60000, "waited_ms": 60000}
+  }
+}

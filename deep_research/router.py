@@ -1,4 +1,4 @@
-"""Round-robin key router with credit-aware skipping and 429 cooldown."""
+"""Round-robin key router with credit-aware skipping and reasoned cooldowns."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ class KeyRouter:
 
     Uses round-robin rotation and skips any key that is either:
       - over its monthly credit budget (local accounting), or
-      - in cooldown after a recent Tavily 429 (independent of local accounting).
+      - temporarily unavailable upstream (independent of local accounting).
 
     The cooldown layer protects against drift between the local credit counter
     and Tavily's authoritative meter: if a key 429s while we still believe it
@@ -72,8 +72,16 @@ class KeyRouter:
         succeeds, normal rotation resumes; if it 429s again, this method is
         called again and cooldown re-extends.
         """
-        until_ts = int(time.time()) + self._cooldown_seconds
-        await asyncio.to_thread(self._tracker.set_cooldown, key, until_ts)
+        await self.mark_unavailable(
+            key, seconds=self._cooldown_seconds, reason="rate_limited"
+        )
+
+    async def mark_unavailable(self, key: str, *, seconds: int, reason: str) -> None:
+        """Skip a rejected key temporarily without inventing credit consumption."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0:
+            raise ValueError("seconds must be a nonnegative integer")
+        until_ts = int(time.time()) + seconds
+        await asyncio.to_thread(self._tracker.set_cooldown, key, until_ts, reason)
 
     async def get_status_async(self) -> list[dict]:
         """Return status without blocking the event loop on SQLite."""
@@ -93,15 +101,16 @@ class KeyRouter:
             )
             cooldown_until = self._tracker.get_cooldown(k)
             in_cooldown = cooldown_until > now
-            result.append(
-                {
-                    "key": f"{k[:8]}...{k[-4:]}",
-                    "used": used,
-                    "limit": self._credits_per_key,
-                    "remaining": remaining,
-                    "utilization_pct": utilization,
-                    "in_cooldown": in_cooldown,
-                    "cooldown_until": cooldown_until if in_cooldown else 0,
-                }
-            )
+            status = {
+                "key": f"{k[:8]}...{k[-4:]}",
+                "used": used,
+                "limit": self._credits_per_key,
+                "remaining": remaining,
+                "utilization_pct": utilization,
+                "in_cooldown": in_cooldown,
+                "cooldown_until": cooldown_until if in_cooldown else 0,
+            }
+            if in_cooldown:
+                status["cooldown_reason"] = self._tracker.get_cooldown_reason(k)
+            result.append(status)
         return result

@@ -40,19 +40,45 @@ def test_stdio_remains_unauthenticated_by_default(monkeypatch) -> None:
     assert settings.auth_token == ""
 
 
-def test_fallback_requires_only_dataforseo_credentials() -> None:
+def test_fallback_requires_only_service_url() -> None:
     settings = Settings(
         tavily_api_keys="test-key",
         fallback_enabled=True,
-        dataforseo_auth="configured-auth",
+        serp_fallback_url="http://100.119.183.110:8090/",
     )
 
     assert settings.fallback_enabled is True
+    assert settings.serp_fallback_url == "http://100.119.183.110:8090"
+    assert settings.serp_fallback_timeout_seconds == 200
 
 
-def test_fallback_rejects_missing_dataforseo_credentials() -> None:
-    with pytest.raises(ValidationError, match="DATAFORSEO_AUTH is missing"):
+def test_fallback_rejects_missing_service_url() -> None:
+    with pytest.raises(ValidationError, match="requires SERP_FALLBACK_URL"):
         Settings(tavily_api_keys="test-key", fallback_enabled=True)
+
+
+@pytest.mark.parametrize("url", [
+    "ftp://example.com", "http://user:pass@example.com", "http://example.com/v1",
+    "http://example.com?token=secret", "http://example.com#fragment", "http://example.com:bad",
+    "http://", "http://example.com:0", "http://exa mple.com",
+])
+def test_service_url_rejects_non_origins(url) -> None:
+    with pytest.raises(ValidationError, match="SERP_FALLBACK_URL"):
+        Settings(tavily_api_keys="test-key", serp_fallback_url=url)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 601, float("nan"), float("inf")])
+def test_invalid_service_timeout(timeout) -> None:
+    with pytest.raises(ValidationError, match="SERP_FALLBACK_TIMEOUT_SECONDS"):
+        Settings(tavily_api_keys="test-key", serp_fallback_timeout_seconds=timeout)
+
+
+def test_pruning_can_be_disabled_without_disabling_audit() -> None:
+    assert Settings(tavily_api_keys="test-key", audit_retention_days=0).audit_retention_days == 0
+
+
+def test_zero_credit_configuration_is_allowed() -> None:
+    assert Settings(tavily_api_keys="test-key", credits_per_key=0).credits_per_key == 0
 
 
 @pytest.mark.parametrize(

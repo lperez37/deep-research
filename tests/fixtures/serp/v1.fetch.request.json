@@ -1,0 +1,6 @@
+{
+  "urls": ["https://example.com/research", "https://google.com/goto?url=CAES1", "http://127.1/"],
+  "format": "markdown",
+  "include_images": false,
+  "query": "public research"
+}

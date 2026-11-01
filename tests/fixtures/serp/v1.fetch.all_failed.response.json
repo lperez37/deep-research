@@ -1,0 +1,6 @@
+{
+  "request_id": "33333333-3333-4333-8333-333333333333",
+  "results": [],
+  "failed": [{"url": "http://127.1/", "final_url": null, "code": "blocked_target", "reason": "legacy_ipv4", "message": "Host is not a public internet address", "retryable": false}],
+  "meta": {"duration_ms": 1, "cost_usd": 0.0, "provider": "jina", "warnings": [], "urls_requested": 1, "urls_succeeded": 0, "urls_failed": 1, "chars_returned": 0, "max_chars_per_url": 5000, "max_total_chars": 30000, "query_used": false, "redirects": {"found": 0, "resolved": 0, "unresolved": 0}, "cost_breakdown": {"jina_usd": 0.0, "goto_converter_usd": 0.0}}
+}

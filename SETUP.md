@@ -197,6 +197,34 @@ start it on the live database until that is resolved. Do not blindly restore
 `env.before` (it may re-enable pruning), restore the snapshot over newer history,
 or perform destructive schema rollback. Never touch the SERP service.
 
+### Verified production cutover: 1 November 2026
+
+Runtime release `4634978` was deployed to `luis@vps` by recreating only
+`deep-research-deep-research-1`. The existing `deep-research_credit-data` volume
+and `/data/credits.db` inode were retained. No database restore, reset or volume
+removal was performed. The separate SERP container ID and start time did not change.
+
+- Online backup: `/data/backups/pre-serp-20261101T204213Z.sqlite3`, also copied to
+  `~/apps/deep-research/backups/` with its manifest and protected configuration backup.
+- SQLite integrity passed. All 28 usage rows, 6,277 audit rows and four historical
+  fallback-spend rows survived; completed audit contents and usage balances were
+  checked against the backup. Production pruning is disabled with retention `0`.
+- The pre-existing explicit `ALLOW_UNAUTHENTICATED_HTTP=true`, absent token and
+  Tailnet-only bind `100.119.183.110:8087` were preserved. This is an existing
+  deployment override, not the secure-by-default configuration for new installs.
+- The production HTTP listener exposed all five tools and reached passive SERP
+  status. It reported four usable Tavily keys and 3,973 locally tracked credits
+  remaining at verification time.
+- 573 offline tests passed, including public-schema snapshots and legacy database
+  preservation. Live forced-zero-credit tests ran inside the deployed image using
+  an isolated in-memory tracker, never changing production balances or audit rows.
+  One search returned five results in about 57.5 seconds with reported cost $0.002;
+  one extraction returned 4,525 characters with reported cost $0. Both identified
+  `FALLBACK USED`, their reason and DataForSEO/Jina provider in the actual MCP output.
+
+Private backups are ignored by Git and must not be committed. The retained image
+tag is `deep-research:pre-serp-20261101`; the rollback retention caveat above applies.
+
 ## In Claude Code (your local machine)
 
 ### Step 1: Remove the official Tavily MCP

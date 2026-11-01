@@ -8,6 +8,10 @@ build/
 *.egg
 .pytest_cache/
 .env
+.env.*
+!.env.example
+backups/
 *.db
+*.sqlite3
 .venv/
 venv/
